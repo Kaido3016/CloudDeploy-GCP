@@ -1,0 +1,291 @@
+# =============================================================================
+# Release pipeline: TAG-DRIVEN ONLY.
+#
+# Nothing runs on ordinary pushes or merges. A deployment happens only when a
+# release tag is pushed, so every deploy is deliberate and traceable:
+#
+#   dev-vX.Y.Z  (tag on a commit in the `dev` branch)  -> dev  Cloud Run service
+#   vX.Y.Z      (tag on a commit in `main`)            -> prod Cloud Run service
+#                                                         (manual approval gate)
+#
+#   git checkout dev  && git tag dev-v1.2.0 && git push origin dev-v1.2.0
+#   git checkout main && git tag v1.2.0     && git push origin v1.2.0
+#
+# Stages: guard -> test -> build (Cloud Build, or GitHub runner as fallback)
+#         -> deploy
+#         -> smoke test (automatic rollback on failure)
+#
+# Auth: Workload Identity Federation (OIDC). No service-account keys anywhere.
+#   build  job -> ci-builder SA        (push images only)
+#   deploy job -> <env>-deploy SA      (dev tags can't get prod rights)
+# Docs: https://github.com/google-github-actions/auth#workload-identity-federation
+#
+# Supply chain: every action is pinned to a full commit SHA (a tag can be
+# moved to malicious code; a SHA can't), with the version in a comment.
+# Upgrades are done deliberately by bumping the SHA. Runners use an explicit OS version
+# (ubuntu-24.04) so a label migration can't change the build silently.
+# =============================================================================
+name: release
+
+on:
+  push:
+    tags:
+      - "dev-v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  # Break-glass: re-run a release by hand (Actions -> release -> Run workflow),
+  # choosing an existing release TAG and, if needed, a different builder.
+  # The guard still refuses anything that isn't a release tag.
+  workflow_dispatch:
+    inputs:
+      build_backend:
+        description: "Builder for this run (default = BUILD_BACKEND variable, else Cloud Build)"
+        type: choice
+        options: [default, cloudbuild, github]
+        default: default
+
+# Never run two deployments to the same environment at once; don't cancel a
+# deploy halfway through.
+concurrency:
+  group: release-${{ startsWith(github.ref_name, 'dev-') && 'dev' || 'prod' }}
+  cancel-in-progress: false
+
+# Least privilege by default; jobs that need more ask for it explicitly.
+permissions:
+  contents: read
+
+env:
+  # Non-secret settings live in repository variables (Settings -> Variables).
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  REGION: ${{ vars.GCP_REGION }}
+  IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.GAR_REPOSITORY }}/${{ vars.IMAGE_NAME }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Guard: work out the target environment and refuse tags on the wrong
+  #    branch (e.g. a prod tag on an unreviewed feature commit).
+  # ---------------------------------------------------------------------------
+  guard:
+    name: Resolve environment
+    runs-on: ubuntu-24.04
+    outputs:
+      environment: ${{ steps.resolve.outputs.environment }}
+      version: ${{ github.ref_name }}
+      backend: ${{ steps.resolve.outputs.backend }}
+    steps:
+      - name: Check out (full history, to verify branch ancestry)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Map tag to environment and verify source branch
+        id: resolve
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+
+          # Manual runs must also be started from a release tag.
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]] || ! [[ "$TAG" =~ ^(dev-)?v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$TAG' is not a release tag. Run this workflow from a dev-vX.Y.Z or vX.Y.Z tag."
+            exit 1
+          fi
+
+          # Builder: manual choice > BUILD_BACKEND variable > Cloud Build.
+          BACKEND="${{ inputs.build_backend }}"
+          [[ -z "$BACKEND" || "$BACKEND" == "default" ]] && BACKEND="${{ vars.BUILD_BACKEND }}"
+          [[ -z "$BACKEND" ]] && BACKEND="cloudbuild"
+          [[ "$BACKEND" == "cloudbuild" || "$BACKEND" == "github" ]] || { echo "::error::Unknown builder '$BACKEND'"; exit 1; }
+          echo "backend=$BACKEND" >> "$GITHUB_OUTPUT"
+
+          if [[ "$TAG" == dev-v* ]]; then
+            ENVIRONMENT=dev;  BRANCH=dev
+          else
+            ENVIRONMENT=prod; BRANCH=main
+          fi
+
+          git fetch --no-tags origin "$BRANCH"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$BRANCH"; then
+            echo "::error::Tag $TAG points to a commit that is not on '$BRANCH'. Refusing to deploy."
+            exit 1
+          fi
+
+          echo "environment=$ENVIRONMENT" >> "$GITHUB_OUTPUT"
+          echo "### Release $TAG -> $ENVIRONMENT (from $BRANCH), built by $BACKEND" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # 2. PHP unit + integration tests against a real MySQL 8.0.
+  #     The test DB password comes from a GitHub secret: sensitive values are
+  #     never written in the workflow. The real cloud DB password is kept out
+  #     of GitHub entirely; it lives in Secret Manager.
+  # ---------------------------------------------------------------------------
+  test:
+    name: PHP tests
+    needs: guard
+    runs-on: ubuntu-24.04
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: app
+          MYSQL_USER: app
+          MYSQL_PASSWORD: ${{ secrets.CI_DB_PASSWORD }}
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up PHP 8.3 (same version as the image)
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: "8.3"
+          extensions: pdo_mysql
+          coverage: none
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Unit tests
+        run: vendor/bin/phpunit --testsuite unit
+
+      - name: Integration tests (real MySQL)
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: "3306"
+          DB_NAME: app
+          DB_USER: app
+          DB_PASS: ${{ secrets.CI_DB_PASSWORD }}
+        run: vendor/bin/phpunit --testsuite integration
+
+  # ---------------------------------------------------------------------------
+  # 3. Build -> Trivy -> push, by ONE of two interchangeable builders.
+  #    Each lives in its own reusable workflow; exactly one runs per release.
+  #      cloudbuild (default): build-cloudbuild.yml, inside GCP; GitHub holds
+  #                            no push rights on this path
+  #      github (fallback):    build-github.yml, on the GitHub runner
+  #    Both enforce the same Trivy policy and return the image digest.
+  # ---------------------------------------------------------------------------
+  build-cloudbuild:
+    name: Build
+    needs: [guard, test]
+    if: needs.guard.outputs.backend == 'cloudbuild'
+    uses: ./.github/workflows/build-cloudbuild.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  build-github:
+    name: Build
+    needs: [guard, test]
+    if: needs.guard.outputs.backend == 'github'
+    uses: ./.github/workflows/build-github.yml
+    permissions:
+      contents: read
+      id-token: write
+      security-events: write
+
+  # ---------------------------------------------------------------------------
+  # 4. Deploy by DIGEST (not tag) so exactly the scanned bytes run.
+  #    `environment:` applies GitHub Environment rules: prod requires a
+  #    reviewer's approval before this job starts.
+  #    Only the image changes; env vars, secrets, SA, scaling and the Cloud SQL
+  #    connection stay as Terraform defined them.
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to ${{ needs.guard.outputs.environment }}
+    needs: [guard, build-cloudbuild, build-github]
+    # Run if the selected builder succeeded (the other one is skipped).
+    if: >-
+      always() && needs.guard.result == 'success' &&
+      (needs.build-cloudbuild.result == 'success' || needs.build-github.result == 'success')
+    runs-on: ubuntu-24.04
+    environment:
+      name: ${{ needs.guard.outputs.environment }}
+      url: ${{ steps.deploy.outputs.url }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # Environment-level variables (differ between dev and prod)
+      DIGEST: ${{ needs.build-cloudbuild.outputs.digest || needs.build-github.outputs.digest }}
+      SERVICE: ${{ vars.CLOUD_RUN_SERVICE }}
+      STATIC_BUCKET: ${{ vars.STATIC_BUCKET }}
+      APP_URL: ${{ vars.APP_URL }}             # load balancer URL
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Authenticate to Google Cloud as this environment's deployer (keyless)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          # Environment-level variable: dev and prod have different deployers,
+          # and GCP only lets each one be used by its own tag channel.
+          service_account: ${{ vars.DEPLOYER_SA }}
+
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Remember current revision (rollback target)
+        id: previous
+        run: |
+          PREV=$(gcloud run services describe "$SERVICE" --region "$REGION" \
+                 --format='value(status.latestReadyRevisionName)')
+          echo "revision=$PREV" >> "$GITHUB_OUTPUT"
+
+      # Static files first: the new revision's HTML may reference new assets.
+      # Old files are kept (no delete) so pages from the previous revision
+      # still load during the rollout.
+      - name: Sync static files to the bucket (served by the LB at /static/*)
+        run: |
+          gcloud storage rsync app/public/static "gs://${STATIC_BUCKET}/static" \
+            --recursive --cache-control="public, max-age=3600"
+
+      - name: Deploy new revision
+        id: deploy
+        run: |
+          set -euo pipefail
+          # Revision named after the release, e.g. php-app-dev-dev-v1-2-0,
+          # so the console shows exactly which release is serving.
+          gcloud run deploy "$SERVICE" \
+            --image "${IMAGE}@${{ env.DIGEST }}" \
+            --region "$REGION" \
+            --revision-suffix "${GITHUB_REF_NAME//./-}" \
+            --quiet
+          # If an earlier rollback pinned traffic to an old revision, new
+          # revisions get 0%. Always route to the newly deployed one.
+          gcloud run services update-traffic "$SERVICE" --region "$REGION" --to-latest --quiet
+          echo "url=${APP_URL}" >> "$GITHUB_OUTPUT"
+
+      # Through the load balancer, exactly as users reach it (the *.run.app URL
+      # is closed to the internet by the LB-only ingress setting).
+      - name: Smoke test (/healthz, /readyz, /static via LB)
+        run: |
+          set -euo pipefail
+          URL="${APP_URL}"
+          for path in /healthz /readyz /static/style.css; do
+            for attempt in 1 2 3 4 5; do
+              code=$(curl -s -o /dev/null -w '%{http_code}' "$URL$path" || true)
+              [[ "$code" == "200" ]] && { echo "$path OK"; continue 2; }
+              echo "$path returned $code (attempt $attempt), retrying..."; sleep 6
+            done
+            echo "::error::Smoke test failed on $path"; exit 1
+          done
+
+      - name: Roll back on failure
+        if: failure() && steps.previous.outputs.revision != ''
+        run: |
+          echo "::warning::Rolling back to ${{ steps.previous.outputs.revision }}"
+          gcloud run services update-traffic "$SERVICE" --region "$REGION" \
+            --to-revisions "${{ steps.previous.outputs.revision }}=100"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Deployed ${GITHUB_REF_NAME} to ${{ needs.guard.outputs.environment }}"
+            echo "- Service: \`${SERVICE}\`"
+            echo "- Image: \`${IMAGE}@${{ env.DIGEST }}\`"
+            echo "- URL: ${APP_URL}"
+          } >> "$GITHUB_STEP_SUMMARY"
